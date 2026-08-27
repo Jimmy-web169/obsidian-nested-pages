@@ -73,6 +73,7 @@
 
 /* Tree rows */
 .nv-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -253,6 +254,27 @@ input.nv-color-custom.nv-color-selected {
   background: var(--interactive-accent-hover, var(--background-modifier-hover));
   outline: 2px solid var(--interactive-accent);
   outline-offset: -2px;
+}
+
+/* Insertion line: the page lands between rows, not inside one. */
+.nv-row.nv-drop-above::after,
+.nv-row.nv-drop-below::after {
+  content: "";
+  position: absolute;
+  left: var(--nv-indent, 4px);
+  right: 4px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--interactive-accent);
+  pointer-events: none;
+}
+
+.nv-row.nv-drop-above::after {
+  top: -1px;
+}
+
+.nv-row.nv-drop-below::after {
+  bottom: -1px;
 }
 
 .nv-tree.nv-drop-root {

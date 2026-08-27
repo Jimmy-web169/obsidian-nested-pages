@@ -15,12 +15,28 @@ import {
 
 const VIEW_TYPE = "nested-pages";
 
+/** "alpha" = names A→Z; "custom" = the user's own drag-and-drop order. */
+type SortMode = "alpha" | "custom";
+
+/** Personal state, in data.json — vault repos usually gitignore this. */
 interface NestedPagesData {
   expanded: string[];
   icons: Record<string, string>;
 }
 
 const DEFAULT_DATA: NestedPagesData = { expanded: [], icons: {} };
+
+/**
+ * The page arrangement, in order.json beside data.json. Kept separate so a
+ * vault tracked in git can share one order across everyone working in it.
+ */
+interface NestedPagesOrder {
+  sortMode: SortMode;
+  /** Per-directory ("" = vault root) list of page titles, in display order. */
+  order: Record<string, string[]>;
+}
+
+const ORDER_FILE = "order.json";
 
 /**
  * A tree node. Two flavors, matching how the vault is organized:
@@ -35,7 +51,10 @@ interface PageNode {
   children: PageNode[];
 }
 
-function buildTree(folder: TFolder): PageNode[] {
+/** Orders the direct children of `dir` ("" = vault root). */
+type SortFn = (dir: string, nodes: PageNode[]) => PageNode[];
+
+function buildTree(folder: TFolder, sort: SortFn): PageNode[] {
   const mdFiles = new Map<string, TFile>();
   const subFolders: TFolder[] = [];
 
@@ -55,15 +74,19 @@ function buildTree(folder: TFolder): PageNode[] {
       title: sub.name,
       file: paired,
       folder: sub,
-      children: buildTree(sub),
+      children: buildTree(sub, sort),
     });
   }
   for (const file of mdFiles.values()) {
     nodes.push({ title: file.basename, file, folder: null, children: [] });
   }
 
-  nodes.sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true }));
-  return nodes;
+  return sort(dirPathOfFolder(folder), nodes);
+}
+
+/** Sorts by name; the fallback whenever there is no custom order to apply. */
+function sortAlpha(nodes: PageNode[]): PageNode[] {
+  return [...nodes].sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true }));
 }
 
 /** Path that identifies a node across rebuilds (folder path wins). */
@@ -75,6 +98,23 @@ function nodeKey(node: PageNode): string {
 function dirPathOf(node: PageNode): string {
   const parent = node.file?.parent ?? node.folder?.parent ?? null;
   return parent && parent.path !== "/" ? parent.path : "";
+}
+
+/** Directory key for a folder itself ("" = vault root). */
+function dirPathOfFolder(folder: TFolder): string {
+  return folder.isRoot() || folder.path === "/" ? "" : folder.path;
+}
+
+/** Directory part of a vault path ("" = vault root). */
+function dirOfPath(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i === -1 ? "" : path.slice(0, i);
+}
+
+/** Page title for a vault path: the file/folder name, minus a ".md" suffix. */
+function titleOfPath(path: string): string {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  return name.endsWith(".md") ? name.slice(0, -3) : name;
 }
 
 function filterTree(nodes: PageNode[], query: string): PageNode[] {
@@ -613,6 +653,9 @@ class MoveTargetModal extends FuzzySuggestModal<MoveTarget> {
   }
 }
 
+/** "into" nests under the hovered row; "before"/"after" reorder beside it. */
+type DropMode = "into" | "before" | "after";
+
 class NestedPagesView extends ItemView {
   private plugin: NestedPagesPlugin;
   private treeEl: HTMLElement | null = null;
@@ -620,6 +663,9 @@ class NestedPagesView extends ItemView {
   private refreshTimer: number | null = null;
   private nodeMap: Map<string, PageNode> = new Map();
   private dragKey: string | null = null;
+  /** Where the current drag would land relative to the row under the cursor. */
+  private dropMode: DropMode = "into";
+  private sortBtn: HTMLElement | null = null;
   /** After a long-press opens a menu, ignore the click the touch release fires */
   private suppressClickUntil = 0;
   private selection: Set<string> = new Set();
@@ -642,6 +688,7 @@ class NestedPagesView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
+    await this.plugin.loadOrder();
     const container = this.contentEl;
     container.empty();
     container.addClass("nv-container");
@@ -658,6 +705,10 @@ class NestedPagesView extends ItemView {
       this.query = search.value.trim();
       this.renderTree();
     });
+
+    this.sortBtn = header.createDiv({ cls: "nv-new-btn" });
+    this.updateSortBtn();
+    this.sortBtn.addEventListener("click", (ev) => this.showSortMenu(ev));
 
     const newBtn = header.createDiv({ cls: "nv-new-btn", attr: { "aria-label": "New…" } });
     setIcon(newBtn, "plus");
@@ -717,15 +768,91 @@ class NestedPagesView extends ItemView {
     if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
     this.refreshTimer = window.setTimeout(() => {
       this.refreshTimer = null;
-      this.renderTree();
+      // Re-read order.json first: a git pull or sync may have brought in a
+      // teammate's arrangement along with the files that triggered this.
+      void this.plugin.loadOrder().then(() => {
+        this.updateSortBtn();
+        this.renderTree();
+      });
     }, 200);
+  }
+
+  // ----- Sorting -----
+
+  /**
+   * In custom mode, titles listed in the saved order for `dir` come first in
+   * that order; anything the list doesn't know about (new or renamed pages)
+   * follows alphabetically.
+   */
+  private sortNodes: SortFn = (dir, nodes) => {
+    const alpha = sortAlpha(nodes);
+    if (this.plugin.sortMode !== "custom") return alpha;
+    const order = this.plugin.order[dir];
+    if (!order || order.length === 0) return alpha;
+    const rank = new Map(order.map((title, i) => [title, i]));
+    const known = alpha
+      .filter((n) => rank.has(n.title))
+      .sort((a, b) => (rank.get(a.title) as number) - (rank.get(b.title) as number));
+    const unknown = alpha.filter((n) => !rank.has(n.title));
+    return [...known, ...unknown];
+  };
+
+  /** Titles of `dir`'s direct children, in the order they are displayed. */
+  private orderedTitles(dir: string): string[] {
+    const folder = dir === "" ? this.app.vault.getRoot() : this.app.vault.getAbstractFileByPath(dir);
+    if (!(folder instanceof TFolder)) return [];
+    return buildTree(folder, this.sortNodes).map((n) => n.title);
+  }
+
+  private updateSortBtn(): void {
+    if (!this.sortBtn) return;
+    const custom = this.plugin.sortMode === "custom";
+    setIcon(this.sortBtn, custom ? "list-ordered" : "arrow-up-narrow-wide");
+    this.sortBtn.setAttribute("aria-label", custom ? "Sort: custom" : "Sort: A→Z");
+  }
+
+  private showSortMenu(ev: MouseEvent): void {
+    const menu = new Menu();
+    const pick = (mode: SortMode) => {
+      this.plugin.sortMode = mode;
+      void this.plugin.persistOrder();
+      this.updateSortBtn();
+      this.renderTree();
+    };
+    menu.addItem((i) =>
+      i
+        .setTitle("Alphabetical")
+        .setIcon("arrow-up-narrow-wide")
+        .setChecked(this.plugin.sortMode === "alpha")
+        .onClick(() => pick("alpha"))
+    );
+    menu.addItem((i) =>
+      i
+        .setTitle("Custom order")
+        .setIcon("list-ordered")
+        .setChecked(this.plugin.sortMode === "custom")
+        .onClick(() => pick("custom"))
+    );
+    if (Object.keys(this.plugin.order).length > 0) {
+      menu.addSeparator();
+      menu.addItem((i) =>
+        i
+          .setTitle("Forget custom order")
+          .setIcon("trash-2")
+          .onClick(() => {
+            this.plugin.order = {};
+            pick("alpha");
+          })
+      );
+    }
+    menu.showAtMouseEvent(ev);
   }
 
   private renderTree(): void {
     if (!this.treeEl) return;
     this.treeEl.empty();
     this.nodeMap.clear();
-    let nodes = buildTree(this.app.vault.getRoot());
+    let nodes = buildTree(this.app.vault.getRoot(), this.sortNodes);
     const filtering = this.query.length > 0;
     if (filtering) nodes = filterTree(nodes, this.query);
     if (nodes.length === 0) {
@@ -749,6 +876,8 @@ class NestedPagesView extends ItemView {
     const item = parent.createDiv({ cls: "nv-item" });
     const row = item.createDiv({ cls: "nv-row" });
     row.style.paddingLeft = `${depth * 16 + 4}px`;
+    // Keeps the drop indicator line aligned with this row's indent.
+    row.style.setProperty("--nv-indent", `${depth * 16 + 4}px`);
     row.dataset.key = key;
     if (node.file) row.dataset.path = node.file.path;
     if (this.selection.has(key)) row.addClass("nv-selected");
@@ -828,7 +957,7 @@ class NestedPagesView extends ItemView {
     // Mobile: long-press = right-click.
     this.addLongPress(row, (ev) => rowMenu(ev));
 
-    // --- Drag & drop: drag a row onto another row to nest it there ---
+    // --- Drag & drop: onto a row nests it there, between rows reorders ---
     row.draggable = true;
     row.addEventListener("dragstart", (ev) => {
       this.dragKey = key;
@@ -837,21 +966,34 @@ class NestedPagesView extends ItemView {
     });
     row.addEventListener("dragend", () => {
       this.dragKey = null;
-      this.treeEl?.querySelectorAll(".nv-drop").forEach((el) => el.removeClass("nv-drop"));
+      this.clearDropMarks();
     });
     row.addEventListener("dragover", (ev) => {
       if (this.dragKey === null || this.dragKey === key) return;
       ev.preventDefault();
-      row.addClass("nv-drop");
+      this.dropMode = this.dropModeFor(ev, row, hasChildren && expanded);
+      const cls =
+        this.dropMode === "into"
+          ? "nv-drop"
+          : this.dropMode === "before"
+            ? "nv-drop-above"
+            : "nv-drop-below";
+      // dragover fires continuously; only touch the DOM when the zone changes.
+      if (!row.hasClass(cls)) {
+        this.clearDropMarks();
+        row.addClass(cls);
+      }
     });
-    row.addEventListener("dragleave", () => row.removeClass("nv-drop"));
+    row.addEventListener("dragleave", () => this.clearDropMarks(row));
     row.addEventListener("drop", (ev) => {
       ev.preventDefault();
-      row.removeClass("nv-drop");
+      const mode = this.dropMode;
+      this.clearDropMarks();
       if (this.dragKey === null || this.dragKey === key) return;
       const nodes = this.draggedNodes();
       this.dragKey = null;
-      void this.moveNodes(nodes, node);
+      if (mode === "into") void this.moveNodes(nodes, node);
+      else void this.reorderNodes(nodes, node, mode);
     });
 
     if (hasChildren && expanded) {
@@ -1260,11 +1402,80 @@ class NestedPagesView extends ItemView {
         }
       }
     };
-    walk(buildTree(this.app.vault.getRoot()), "");
+    walk(buildTree(this.app.vault.getRoot(), this.sortNodes), "");
     return targets;
   }
 
   /** Move nodes to become children of `target` (null = vault root). */
+  // ----- Drop targeting -----
+
+  private clearDropMarks(only?: HTMLElement): void {
+    const marks = ".nv-drop, .nv-drop-above, .nv-drop-below";
+    const targets: Element[] = only ? [only] : Array.from(this.treeEl?.querySelectorAll(marks) ?? []);
+    for (const el of targets) {
+      el.removeClass("nv-drop");
+      el.removeClass("nv-drop-above");
+      el.removeClass("nv-drop-below");
+    }
+  }
+
+  /**
+   * The top and bottom strips of a row reorder beside it, the middle nests
+   * into it. An expanded row has no "after" strip: the space under it belongs
+   * to its children, so dropping there nests instead.
+   */
+  private dropModeFor(ev: DragEvent, row: HTMLElement, expanded: boolean): DropMode {
+    const rect = row.getBoundingClientRect();
+    const edge = Math.min(8, Math.max(4, rect.height * 0.3));
+    const y = ev.clientY - rect.top;
+    if (y < edge) return "before";
+    if (!expanded && y > rect.height - edge) return "after";
+    return "into";
+  }
+
+  /**
+   * Place the dragged pages beside `ref` instead of inside it. Anything not
+   * already in `ref`'s directory is moved there first; the resulting sibling
+   * order is saved, which also switches the view to custom sort.
+   */
+  private async reorderNodes(
+    nodes: PageNode[],
+    ref: PageNode,
+    position: "before" | "after"
+  ): Promise<void> {
+    const dragged = this.dedupeNested(nodes);
+    const refKey = nodeKey(ref);
+    if (dragged.length === 0 || dragged.some((n) => nodeKey(n) === refKey)) return;
+    const dir = dirPathOf(ref);
+    if (dragged.some((n) => n.folder && (dir === n.folder.path || dir.startsWith(n.folder.path + "/")))) {
+      new Notice("Cannot move into itself");
+      return;
+    }
+
+    try {
+      const titles: string[] = [];
+      for (const node of dragged) {
+        if (dirPathOf(node) !== dir) await this.moveNode(node, dir);
+        titles.push(node.title);
+      }
+      const moved = new Set(titles);
+      const rest = this.orderedTitles(dir).filter((t) => !moved.has(t));
+      const refIdx = rest.indexOf(ref.title);
+      const at = refIdx === -1 ? rest.length : position === "before" ? refIdx : refIdx + 1;
+      rest.splice(at, 0, ...titles);
+
+      this.plugin.order[dir] = rest;
+      this.plugin.sortMode = "custom";
+      await this.plugin.persistOrder();
+      this.updateSortBtn();
+      this.clearSelection();
+      this.renderTree();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      new Notice(`Reorder failed: ${msg}`);
+    }
+  }
+
   private async moveNodes(nodes: PageNode[], target: PageNode | null): Promise<void> {
     if (nodes.length === 0) return;
     try {
@@ -1375,22 +1586,38 @@ class NestedPagesView extends ItemView {
 export default class NestedPagesPlugin extends Plugin {
   expanded: Set<string> = new Set();
   icons: Record<string, string> = {};
+  sortMode: SortMode = "alpha";
+  order: Record<string, string[]> = {};
 
   async onload(): Promise<void> {
     const data = ((await this.loadData()) ?? DEFAULT_DATA) as NestedPagesData;
     this.expanded = new Set(data.expanded ?? []);
     this.icons = data.icons ?? {};
 
+    // Older versions kept the arrangement in data.json; lift it into
+    // order.json the first time, then drop it from data.json.
+    const hasOrderFile = await this.loadOrder();
+    const legacy = data as Partial<NestedPagesOrder>;
+    if (!hasOrderFile && (legacy.order || legacy.sortMode)) {
+      this.sortMode = legacy.sortMode === "custom" ? "custom" : "alpha";
+      this.order = legacy.order ?? {};
+      await this.persistOrder();
+      await this.persist();
+    }
+
     this.registerView(VIEW_TYPE, (leaf) => new NestedPagesView(leaf, this));
 
     // Keep folder icons attached across renames/moves.
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
+        let dirty = false;
         if (this.icons[oldPath]) {
           this.icons[file.path] = this.icons[oldPath];
           delete this.icons[oldPath];
-          void this.persist();
+          dirty = true;
         }
+        if (dirty) void this.persist();
+        if (this.trackRenameInOrder(oldPath, file.path)) void this.persistOrder();
       })
     );
 
@@ -1407,6 +1634,59 @@ export default class NestedPagesPlugin extends Plugin {
 
   onunload(): void {
     // Obsidian detaches our views automatically.
+  }
+
+  /**
+   * Keep the saved custom order in step with a rename or move: a rename in
+   * place swaps the title, a move just drops it from the old directory (the
+   * page then sorts to the end of its new one until dragged into place).
+   */
+  private trackRenameInOrder(oldPath: string, newPath: string): boolean {
+    const oldDir = dirOfPath(oldPath);
+    const oldTitle = titleOfPath(oldPath);
+    const list = this.order[oldDir];
+    const idx = list?.indexOf(oldTitle) ?? -1;
+    if (!list || idx === -1) return false;
+
+    const newTitle = titleOfPath(newPath);
+    if (dirOfPath(newPath) === oldDir) {
+      // A page is a note + same-name folder, so both halves fire a rename;
+      // the second one finds the title already updated and does nothing.
+      if (list.includes(newTitle)) list.splice(idx, 1);
+      else list[idx] = newTitle;
+    } else {
+      list.splice(idx, 1);
+    }
+    if (list.length === 0) delete this.order[oldDir];
+    return true;
+  }
+
+  private orderPath(): string | null {
+    return this.manifest.dir ? `${this.manifest.dir}/${ORDER_FILE}` : null;
+  }
+
+  /** Read order.json into memory. Returns false if there is no file yet. */
+  async loadOrder(): Promise<boolean> {
+    const path = this.orderPath();
+    if (!path) return false;
+    try {
+      if (!(await this.app.vault.adapter.exists(path))) return false;
+      const parsed = JSON.parse(await this.app.vault.adapter.read(path)) as Partial<NestedPagesOrder>;
+      this.sortMode = parsed.sortMode === "custom" ? "custom" : "alpha";
+      this.order = parsed.order ?? {};
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      new Notice(`Nested pages: could not read ${ORDER_FILE} (${msg})`);
+      return false;
+    }
+  }
+
+  async persistOrder(): Promise<void> {
+    const path = this.orderPath();
+    if (!path) return;
+    const body: NestedPagesOrder = { sortMode: this.sortMode, order: this.order };
+    await this.app.vault.adapter.write(path, JSON.stringify(body, null, 2) + "\n");
   }
 
   async persist(): Promise<void> {
