@@ -815,6 +815,16 @@ class NestedPagesView extends ItemView {
       }
     });
 
+    // Middle-click opens the page in a new tab (and never starts autoscroll).
+    row.addEventListener("mousedown", (ev) => {
+      if (ev.button === 1) ev.preventDefault();
+    });
+    row.addEventListener("auxclick", (ev) => {
+      if (ev.button !== 1 || !node.file) return;
+      ev.preventDefault();
+      void this.app.workspace.getLeaf("tab").openFile(node.file);
+    });
+
     const rowMenu = (ev: MouseEvent) => {
       ev.preventDefault();
       if (this.selection.has(key) && this.selection.size > 1) {
